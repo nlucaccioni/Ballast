@@ -1,0 +1,38 @@
+name: CI
+
+# Lint and unit tests on every push to master and every pull request. The
+# tests only cover Electron-free modules (see test/), so this runs on plain
+# Node on Linux. No app build here: that's release.yml's job.
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch/PR makes an older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      # Neither lint nor the tests launch Electron, so skip its ~100 MB
+      # binary download during npm ci.
+      ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run lint
+
+      - run: npm test
