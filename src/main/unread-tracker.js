@@ -11,6 +11,20 @@ const { REPORT_UNREAD } = require('../renderer/shared/ipc-channels');
 // is assumed to be a non-list view and ignored.
 const GMAIL_LIST_HASH = /^#(?:inbox|starred|snoozed|sent|drafts|all|spam|trash|important|chats)(?:\/p\d+)?$|^#label\/[^/]+$|^#search\/[^/]*$/;
 
+// The unread count in a page title, or null if it shows none. Apps put it
+// in one of two places: leading the title ("(3) WhatsApp") or right after
+// the first segment ("Inbox (3) - you@gmail.com - Gmail"). A number in
+// parentheses anywhere else ("Q3 (2025) planning") is just part of the
+// title. Large counts carry separators: Gmail shows "Inbox (1,234)".
+const TITLE_COUNT = /^\s*\((\d[\d.,\s]*)\)|^[^()]*?\((\d[\d.,\s]*)\)\s+[-–—|·•]\s/;
+
+function titleCount(title) {
+  const match = String(title || '').match(TITLE_COUNT);
+  if (!match) return null;
+  const digits = (match[1] ?? match[2]).replace(/\D/g, '');
+  return digits ? parseInt(digits, 10) : null;
+}
+
 // Strategy: title-count — e.g. document.title becomes "Inbox (3) - Gmail".
 // The count-bearing case always updates the badge. A title with no count is
 // otherwise ignored (stays stale) rather than treated as zero, since for
@@ -20,9 +34,9 @@ const GMAIL_LIST_HASH = /^#(?:inbox|starred|snoozed|sent|drafts|all|spam|trash|i
 // GMAIL_LIST_HASH above), so a bare title there can confidently mean zero.
 function watchTitleCount(view, onChange) {
   view.webContents.on('page-title-updated', (event, title) => {
-    const match = title.match(/\((\d+)\)/);
-    if (match) {
-      onChange(parseInt(match[1], 10));
+    const count = titleCount(title);
+    if (count !== null) {
+      onChange(count);
       return;
     }
     let url;

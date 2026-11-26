@@ -355,12 +355,13 @@ function createGroupFromApps(sourceAppId, targetAppId, before = false) {
   const newGroup = { id: generateGroupId(), label: '', color: null, appIds };
   setGroups([...getGroups(), newGroup]);
 
-  const order = getSidebarOrder().filter(
-    (item) => !(item.type === 'app' && (item.id === sourceAppId || item.id === targetAppId))
-  );
-  const targetIndex = getSidebarOrder().findIndex((item) => item.type === 'app' && item.id === targetAppId);
-  const insertAt = Math.min(targetIndex === -1 ? order.length : targetIndex, order.length);
-  order.splice(insertAt, 0, { type: 'group', id: newGroup.id });
+  // The group takes targetAppId's own slot. Located after sourceAppId is
+  // filtered out, so a source sitting above the target can't shift it.
+  const order = getSidebarOrder().filter((item) => !(item.type === 'app' && item.id === sourceAppId));
+  const targetIndex = order.findIndex((item) => item.type === 'app' && item.id === targetAppId);
+  const groupEntry = { type: 'group', id: newGroup.id };
+  if (targetIndex === -1) order.push(groupEntry);
+  else order.splice(targetIndex, 1, groupEntry);
   setSidebarOrder(order);
   return newGroup;
 }

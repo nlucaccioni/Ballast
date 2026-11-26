@@ -8,6 +8,10 @@ let win = null;
 // a "you're up to date" / error dialog — the quiet startup check should
 // only ever surface UI when there's actually something to do.
 let manualCheckInFlight = false;
+// Set once the user has agreed to download an update — a failure from then
+// on is a failed download, worth reporting however the check was started.
+let downloadInFlight = false;
+let windowsUpdaterInitialized = false;
 
 function isNewer(a, b) {
   const pa = a.split('.').map(Number);
@@ -40,6 +44,8 @@ function showCheckFailed(detail) {
 // prompts instead of the silent default, so nothing installs without the
 // user agreeing to it first.
 function initWindowsUpdater() {
+  if (windowsUpdaterInitialized) return;
+  windowsUpdaterInitialized = true;
   autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = false;
 
@@ -54,11 +60,16 @@ function initWindowsUpdater() {
         message: `Ballast ${info.version} is available (you have ${app.getVersion()}). Download it now?`,
       })
       .then(({ response }) => {
-        if (response === 0) autoUpdater.downloadUpdate();
+        if (response !== 0) return;
+        downloadInFlight = true;
+        // Failures are reported by the 'error' listener below; this only
+        // keeps the rejection from going unhandled.
+        autoUpdater.downloadUpdate().catch(() => {});
       });
   });
 
   autoUpdater.on('update-downloaded', () => {
+    downloadInFlight = false;
     dialog
       .showMessageBox(win, {
         type: 'info',
@@ -74,7 +85,19 @@ function initWindowsUpdater() {
   });
 
   autoUpdater.on('update-not-available', showUpToDate);
-  autoUpdater.on('error', (err) => showCheckFailed(err?.message));
+  autoUpdater.on('error', (err) => {
+    if (downloadInFlight) {
+      downloadInFlight = false;
+      dialog.showMessageBox(win, {
+        type: 'error',
+        title: 'Update failed',
+        message: 'Could not download the update.',
+        detail: err?.message,
+      });
+      return;
+    }
+    showCheckFailed(err?.message);
+  });
 }
 
 // macOS: Squirrel.Mac refuses to apply an update to an unsigned app no
@@ -98,6 +121,12 @@ function checkMacRelease() {
       body += chunk;
     });
     response.on('end', () => {
+      // A rate limit (403) or missing release (404) still has a JSON body —
+      // just one with no tag_name, which would otherwise read as up to date.
+      if (response.statusCode !== 200) {
+        showCheckFailed(`GitHub responded with HTTP ${response.statusCode}.`);
+        return;
+      }
       let release;
       try {
         release = JSON.parse(body);
@@ -145,7 +174,9 @@ function checkForUpdates({ silent = false } = {}) {
   manualCheckInFlight = !silent;
 
   if (process.platform === 'win32') {
-    autoUpdater.checkForUpdates().catch((err) => showCheckFailed(err?.message));
+    // electron-updater both emits 'error' and rejects on failure — the
+    // 'error' listener (initWindowsUpdater) already reports it.
+    autoUpdater.checkForUpdates().catch(() => {});
   } else if (process.platform === 'darwin') {
     checkMacRelease();
   }

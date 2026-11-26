@@ -51,7 +51,9 @@ contextBridge.executeInMainWorld({
       constructor(title, options) {
         const text = String(title ?? '');
         const labeled = label && !text.startsWith(label) ? `${label} · ${text}` : text;
-        if (persistent) {
+        // Without permission, the plain path below lets Chromium refuse it
+        // the way it would any notification (main checks again too).
+        if (persistent && OriginalNotification.permission === 'granted') {
           window.electronAPI.showPersistentNotification({
             title: labeled,
             body: String(options?.body ?? ''),

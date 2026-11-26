@@ -164,7 +164,6 @@ function createWindow() {
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'sidebar', 'index.html'));
 
   viewManager = new ViewManager(mainWindow);
-  registerIpcHandlers(viewManager, mainWindow, appMenu);
 
   const apps = configStore.getApps();
   viewManager.warmUp(apps);
@@ -207,6 +206,20 @@ app.on('second-instance', () => {
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
+  // Once per process, not per window — ipcMain.handle throws if a channel
+  // is registered twice, which a second createWindow() (macOS activate)
+  // would otherwise do. The getters hand each message the current window.
+  registerIpcHandlers(
+    {
+      get viewManager() {
+        return viewManager;
+      },
+      get mainWindow() {
+        return mainWindow;
+      },
+    },
+    appMenu
+  );
   createWindow();
 
   app.on('activate', () => {

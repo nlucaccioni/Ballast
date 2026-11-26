@@ -1,9 +1,21 @@
 const { session, dialog } = require('electron');
 const Store = require('electron-store');
+const configStore = require('./config-store');
+const { siteOf } = require('./url-utils');
 
 const permissionStore = new Store({ name: 'permissions' });
 
 const configuredPartitions = new Set();
+
+// Sessions are configured once per process, but the window their prompts
+// belong to can be replaced (macOS keeps running with no window and makes
+// a new one on activate) — so prompts look up the current one instead of
+// capturing whichever existed when the session was first configured.
+let parentWindow = null;
+
+function dialogParent() {
+  return parentWindow && !parentWindow.isDestroyed() ? parentWindow : undefined;
+}
 
 // Sensitive enough that a site shouldn't get them without the user actually
 // seeing and approving the request — mirrors what Chrome itself gates
@@ -92,25 +104,68 @@ function saveGrant(key, allow) {
   permissionStore.set('grants', grants);
 }
 
-function deleteGrant(key) {
-  const grants = loadGrants();
-  delete grants[key];
-  permissionStore.set('grants', grants);
+// Which pinned app each page's WebContents belongs to (its primary view,
+// its tabs, popups they open) — registered by ViewManager, so a permission
+// request can be matched to the app-level choices the "Site permissions"
+// UIs and "Mute notifications" make.
+const appIdByWebContentsId = new Map();
+
+function registerAppWebContents(contents, appId) {
+  const id = contents.id;
+  appIdByWebContentsId.set(id, appId);
+  contents.once('destroyed', () => {
+    if (appIdByWebContentsId.get(id) === appId) appIdByWebContentsId.delete(id);
+  });
 }
 
-// Reads/writes a grant by app rather than by raw origin — for the "Site
-// permissions" submenu (see ipc.js), which only ever deals with an app's own
-// primary origin, not the requestingUrl an in-page permission prompt saw
-// (which could technically differ, e.g. an embedded iframe's origin; not
-// worth exposing that distinction in a menu meant to unblock "I fat-fingered
-// Block on this app").
-function getAppPermissionState(app, permission) {
-  const origin = originFromUrl(app.lastUrl || app.url);
-  if (!origin) return 'ask';
-  const key = grantKey(app.partition, origin, permission);
+// App-level choices are keyed by app id, not by origin: an app's current
+// origin drifts as it navigates (a workspace subdomain to app.slack.com, a
+// sign-in hop, ...), and a choice keyed to whichever origin it happened to
+// be on when the user set it would stop applying the moment it moved.
+function appGrantKey(appId, permission) {
+  return `app:${appId}|${permission}`;
+}
+
+// The stored decision for a request: the app-level choice for the app this
+// page belongs to — only for origins on that app's own site, so an
+// embedded third-party frame doesn't inherit it — else whatever an
+// in-page prompt stored for this exact origin. undefined if neither.
+function storedDecision(partitionName, contents, origin, permission) {
   const grants = loadGrants();
-  if (!(key in grants)) return DEFAULT_ALLOW_PERMISSIONS.has(permission) ? 'allow' : 'ask';
-  return grants[key] ? 'allow' : 'block';
+  const appId = contents && !contents.isDestroyed() ? appIdByWebContentsId.get(contents.id) : undefined;
+  const app = appId ? configStore.getApp(appId) : null;
+  if (app && siteOf(origin) === siteOf(app.url)) {
+    const appKey = appGrantKey(app.id, permission);
+    if (appKey in grants) return grants[appKey];
+  }
+  const key = grantKey(partitionName, origin, permission);
+  return key in grants ? grants[key] : undefined;
+}
+
+// Whether a page may use a permission right now, for paths that bypass
+// Chromium's own permission checks — main's persistent notifications (see
+// ViewManager.showPersistentNotification).
+function isPermissionGranted(partitionName, contents, permission) {
+  if (!contents || contents.isDestroyed()) return false;
+  const origin = originFromUrl(contents.getURL());
+  if (!origin) return false;
+  const decision = storedDecision(partitionName, contents, origin, permission);
+  if (decision !== undefined) return decision;
+  return DEFAULT_ALLOW_PERMISSIONS.has(permission);
+}
+
+// The state the "Site permissions" UIs show for an app: its app-level
+// choice if one was made, else what a prompt stored for its current
+// origin (how "I fat-fingered Block on this app" shows up), else the
+// default.
+function getAppPermissionState(app, permission) {
+  const grants = loadGrants();
+  const appKey = appGrantKey(app.id, permission);
+  if (appKey in grants) return grants[appKey] ? 'allow' : 'block';
+  const origin = originFromUrl(app.lastUrl || app.url);
+  const key = origin && grantKey(app.partition, origin, permission);
+  if (key && key in grants) return grants[key] ? 'allow' : 'block';
+  return DEFAULT_ALLOW_PERMISSIONS.has(permission) ? 'allow' : 'ask';
 }
 
 // Which states the permission UIs offer for a permission — "Ask" is
@@ -119,18 +174,20 @@ function permissionStates(permission) {
   return DEFAULT_ALLOW_PERMISSIONS.has(permission) ? ['allow', 'block'] : ['ask', 'allow', 'block'];
 }
 
+// Also clears the current origin's own prompt answer, so the result is
+// exactly what was picked — "Ask" really asks again rather than falling
+// back to an old Block.
 function setAppPermissionState(app, permission, state) {
+  const grants = loadGrants();
   const origin = originFromUrl(app.lastUrl || app.url);
-  if (!origin) return;
-  const key = grantKey(app.partition, origin, permission);
-  if (state === 'ask') {
-    deleteGrant(key);
-  } else {
-    saveGrant(key, state === 'allow');
-  }
+  if (origin) delete grants[grantKey(app.partition, origin, permission)];
+  const appKey = appGrantKey(app.id, permission);
+  if (state === 'ask') delete grants[appKey];
+  else grants[appKey] = state === 'allow';
+  permissionStore.set('grants', grants);
 }
 
-function configurePermissions(partitionSession, partitionName, win) {
+function configurePermissions(partitionSession, partitionName) {
   if (configuredPartitions.has(partitionName)) return;
   configuredPartitions.add(partitionName);
 
@@ -142,9 +199,9 @@ function configurePermissions(partitionSession, partitionName, win) {
     }
 
     const key = grantKey(partitionName, origin, permission);
-    const grants = loadGrants();
-    if (key in grants) {
-      callback(grants[key]);
+    const decision = storedDecision(partitionName, webContents, origin, permission);
+    if (decision !== undefined) {
+      callback(decision);
       return;
     }
 
@@ -170,7 +227,7 @@ function configurePermissions(partitionSession, partitionName, win) {
 
     const label = PERMISSION_LABELS[permission] || permission;
     dialog
-      .showMessageBox(win, {
+      .showMessageBox(dialogParent(), {
         type: 'question',
         buttons: ['Block', 'Allow'],
         defaultId: 1,
@@ -194,9 +251,8 @@ function configurePermissions(partitionSession, partitionName, win) {
     // makes navigator.permissions report "denied" despite the grant.
     const origin = originFromUrl(requestingOrigin);
     if (!origin) return false;
-    const key = grantKey(partitionName, origin, permission);
-    const grants = loadGrants();
-    if (key in grants) return grants[key];
+    const decision = storedDecision(partitionName, webContents, origin, permission);
+    if (decision !== undefined) return decision;
     if (DEFAULT_ALLOW_PERMISSIONS.has(permission)) return true;
     return !PROMPT_PERMISSIONS.has(permission) && !DENY_PERMISSIONS.has(permission);
   });
@@ -207,12 +263,12 @@ const configuredDownloadSessions = new Set();
 // Without this, session.downloadURL() (what the context menu's "Save
 // as.../Save link as..." use) saves silently straight to the default
 // Downloads folder — no prompt at all. A real browser always asks where.
-function configureDownloads(partitionSession, win) {
+function configureDownloads(partitionSession) {
   if (configuredDownloadSessions.has(partitionSession)) return;
   configuredDownloadSessions.add(partitionSession);
 
   partitionSession.on('will-download', (event, item) => {
-    const savePath = dialog.showSaveDialogSync(win, { defaultPath: item.getFilename() });
+    const savePath = dialog.showSaveDialogSync(dialogParent(), { defaultPath: item.getFilename() });
     if (!savePath) {
       item.cancel();
       return;
@@ -222,10 +278,11 @@ function configureDownloads(partitionSession, win) {
 }
 
 function getSessionForApp(app, win) {
+  parentWindow = win;
   // 'persist:xxx' survives restarts; without 'persist:' it's in-memory only
   const partitionSession = session.fromPartition(app.partition, { cache: true });
-  configurePermissions(partitionSession, app.partition, win);
-  configureDownloads(partitionSession, win);
+  configurePermissions(partitionSession, app.partition);
+  configureDownloads(partitionSession);
   return partitionSession;
 }
 
@@ -237,4 +294,6 @@ module.exports = {
   getAppPermissionState,
   setAppPermissionState,
   permissionStates,
+  registerAppWebContents,
+  isPermissionGranted,
 };

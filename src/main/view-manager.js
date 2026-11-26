@@ -10,6 +10,8 @@ const {
   getAppPermissionState,
   permissionStates,
   setAppPermissionState,
+  registerAppWebContents,
+  isPermissionGranted,
 } = require('./session-manager');
 const { rootDomain, siteOf, looksLikeAuthFlow } = require('./url-utils');
 const { watchTitleCount, watchAppBadge } = require('./unread-tracker');
@@ -243,6 +245,12 @@ const HONEST_USER_AGENT =
 
 const cloudflareFallbackSessions = new WeakSet();
 
+// Only ordinary web pages are ever opened as tabs — page content can point
+// a link or image at file://, a custom protocol, ...
+function isWebUrl(url) {
+  return /^https?:[/][/]/i.test(url || '');
+}
+
 class ViewManager {
   constructor(win) {
     this.win = win;
@@ -272,6 +280,30 @@ class ViewManager {
     // checkIdleViews for the actual eligibility rule (global mode + per-app
     // override + never the focused view).
     this.hibernateTimer = setInterval(() => this.checkIdleViews(), HIBERNATE_CHECK_INTERVAL_MS);
+
+    // Closing the window doesn't end the views' pages — on macOS the app
+    // keeps running and a new window gets its own ViewManager, so this
+    // one's views and timer would otherwise live on, unreachable. The maps
+    // are cleared before anything is closed so the self-close 'close'
+    // handlers (getOrCreate/getOrCreateTabView) don't treat this as the
+    // page closing itself and remove saved tabs.
+    this.win.once('closed', () => {
+      clearInterval(this.hibernateTimer);
+      const pages = [
+        ...this.views.values(),
+        ...this.tabViews.values(),
+        this.cornerMask,
+        this.tooltipOverlay,
+        ...this.loadedLazyOverlays(),
+      ];
+      this.views.clear();
+      this.tabViews.clear();
+      this.focusedView = null;
+      this.findView = null;
+      for (const view of pages) {
+        if (!view.webContents.isDestroyed()) view.webContents.close();
+      }
+    });
 
     // Electron has no API to round a WebContentsView's own corner, so this
     // is a small transparent overlay painted with an inverse-rounded-corner
@@ -936,10 +968,20 @@ class ViewManager {
     }
   }
 
+  // A tab restored from disk and never visited, or a hibernated view, has
+  // no live page — view is null then and url falls back to the stored
+  // record, so these actions still work on it.
   resolveTarget(appId, tabId) {
-    const view = tabId === null ? this.views.get(appId) : this.tabViews.get(tabId);
-    if (!view) return null;
-    const url = view.webContents.getURL();
+    const view = (tabId === null ? this.views.get(appId) : this.tabViews.get(tabId)) || null;
+    let storedUrl;
+    if (tabId === null) {
+      const app = configStore.getApp(appId);
+      storedUrl = app && (app.lastUrl || app.url);
+    } else {
+      storedUrl = configStore.getTabs(appId).find((t) => t.id === tabId)?.url;
+    }
+    const liveUrl = view && !view.webContents.isDestroyed() ? view.webContents.getURL() : '';
+    const url = liveUrl || storedUrl;
     if (!url) return null;
     return { appId, tabId, view, url };
   }
@@ -979,9 +1021,12 @@ class ViewManager {
     if (!target || target.tabId === null) return;
     const { url: tabUrl } = target;
 
+    const app = configStore.getApp(appId);
+    if (!app) return;
+    // May be hibernated — then there's no page to navigate, and the
+    // updated lastUrl below is what it wakes up on.
     const primaryView = this.views.get(appId);
-    if (!primaryView) return;
-    const oldPrimaryUrl = primaryView.webContents.getURL() || configStore.getApp(appId)?.url;
+    const oldPrimaryUrl = primaryView?.webContents.getURL() || app.lastUrl || app.url;
     const oldMeta = this.meta.get(appId) || {};
     const tabView = this.tabViews.get(tabId);
     const wasFocusedOnTab = tabView && this.focusedView === tabView;
@@ -995,13 +1040,13 @@ class ViewManager {
       configStore.addTab(appId, { url: oldPrimaryUrl, title: oldMeta.title, faviconUrl: oldMeta.faviconUrl });
     }
 
-    primaryView.webContents.loadURL(tabUrl);
     configStore.updateAppLastUrl(appId, tabUrl);
+    if (primaryView) primaryView.webContents.loadURL(tabUrl);
     this.emitTabsChanged(appId);
 
     if (wasFocusedOnTab) {
       this.activeTabByApp.set(appId, null);
-      this.setFocusedView(primaryView);
+      this.setFocusedView(primaryView || this.getOrCreate(configStore.getApp(appId)));
       this.emitActiveChanged();
       this.emitNavStateForFocused();
     }
@@ -1025,7 +1070,7 @@ class ViewManager {
       return;
     }
     const target = this.resolveTarget(ctx.appId, ctx.tabId);
-    if (target) target.view.webContents.loadURL(resolvedUrl);
+    if (target?.view) target.view.webContents.loadURL(resolvedUrl);
   }
 
   tabMenuDuplicate() {
@@ -1159,6 +1204,7 @@ class ViewManager {
         childWindow.show();
       }
       this.centerNextPopup = false;
+      registerAppWebContents(childWindow.webContents, ownerAppId);
       this.attachWindowOpenHandler(childWindow, ownerAppId);
       const closeChild = () => {
         if (!childWindow.isDestroyed()) childWindow.close();
@@ -1184,7 +1230,9 @@ class ViewManager {
 
       if (params.mediaType === 'image') {
         items.push(
-          { label: 'Open image in new tab', click: () => this.openTab(ownerAppId, { url: params.srcURL }) },
+          ...(isWebUrl(params.srcURL)
+            ? [{ label: 'Open image in new tab', click: () => this.openTab(ownerAppId, { url: params.srcURL }) }]
+            : []),
           { label: 'Save image as...', click: () => view.webContents.downloadURL(params.srcURL) },
           { label: 'Copy image', click: () => view.webContents.copyImageAt(params.x, params.y) },
           { label: 'Copy image address', click: () => clipboard.writeText(params.srcURL) },
@@ -1194,7 +1242,9 @@ class ViewManager {
       if (params.linkURL) {
         if (items.length) items.push({ type: 'separator' });
         items.push(
-          { label: 'Open link in new tab', click: () => this.openTab(ownerAppId, { url: params.linkURL }) },
+          ...(isWebUrl(params.linkURL)
+            ? [{ label: 'Open link in new tab', click: () => this.openTab(ownerAppId, { url: params.linkURL }) }]
+            : []),
           { label: 'Save link as...', click: () => view.webContents.downloadURL(params.linkURL) },
           { label: 'Copy link', click: () => clipboard.writeText(params.linkURL) },
         );
@@ -1318,6 +1368,7 @@ class ViewManager {
       },
     });
     view.webContents.setUserAgent(DESKTOP_USER_AGENT);
+    registerAppWebContents(view.webContents, app.id);
     this.attachCloudflareFallback(view.webContents.session);
     view.webContents.setAudioMuted(!!app.audioMuted);
     // Reopens wherever this app was last left (e.g. which Google account
@@ -1415,12 +1466,13 @@ class ViewManager {
       },
     });
     view.webContents.setUserAgent(DESKTOP_USER_AGENT);
+    registerAppWebContents(view.webContents, appId);
     this.attachCloudflareFallback(view.webContents.session);
     view.webContents.loadURL(tab.url);
 
     this.attachWindowOpenHandler(view, appId);
     this.attachContextMenu(view, appId);
-    this.attachNotificationIpc(view, appId);
+    this.attachNotificationIpc(view, appId, tab.id);
     this.attachFindInPage(view);
 
     view.webContents.on('page-favicon-updated', (event, favicons) => {
@@ -1776,10 +1828,11 @@ class ViewManager {
   // See webview-preload.js's Notification wrapper. Per-view
   // webContents.ipc scoping (same as watchAppBadge), so each message
   // already knows which app it came from without any sender lookup.
-  attachNotificationIpc(view, appId) {
-    view.webContents.ipc.on('app:notification-clicked', () => this.focusFromNotification(appId));
+  // tabId is null for an app's primary view.
+  attachNotificationIpc(view, appId, tabId = null) {
+    view.webContents.ipc.on('app:notification-clicked', () => this.focusFromNotification(appId, tabId));
     view.webContents.ipc.on('app:show-persistent-notification', (event, details) => {
-      this.showPersistentNotification(appId, view, details);
+      this.showPersistentNotification(appId, tabId, view, details);
     });
   }
 
@@ -1796,7 +1849,12 @@ class ViewManager {
   // Held in this.persistentNotifications until closed, both so events keep
   // arriving (an unreferenced Notification can be garbage-collected) and so
   // a newer one with the same tag replaces it, like a browser would.
-  async showPersistentNotification(appId, view, { title, body, icon, tag }) {
+  async showPersistentNotification(appId, tabId, view, { title, body, icon, tag } = {}) {
+    // Main shows these itself, outside Chromium's own permission check, so
+    // the app's notification choice (Site permissions, "Mute
+    // notifications") is applied here instead.
+    const appConfig = configStore.getApp(appId);
+    if (!appConfig || !isPermissionGranted(appConfig.partition, view.webContents, 'notifications')) return;
     const image = await this.notificationIcon(view, icon);
     const notificationId = `ballast-${crypto.randomUUID()}`;
     const notification =
@@ -1825,7 +1883,7 @@ class ViewManager {
     };
     notification.on('click', () => {
       forget();
-      this.focusFromNotification(appId);
+      this.focusFromNotification(appId, tabId);
     });
     notification.on('action', () => {
       forget();
@@ -1870,15 +1928,17 @@ class ViewManager {
     }
   }
 
-  // A notification click from an app's primary view: bring the window
-  // forward (it may be minimized or behind other windows) and switch to
-  // that app's primary view, where the notification came from.
-  focusFromNotification(appId) {
+  // A notification click: bring the window forward (it may be minimized or
+  // behind other windows) and switch to the view it came from — the tab
+  // (tabId), if it still exists, else the app's primary view.
+  focusFromNotification(appId, tabId = null) {
     if (this.win.isDestroyed()) return;
     if (this.win.isMinimized()) this.win.restore();
     this.win.show();
     this.win.focus();
-    this.showAppPrimary(appId);
+    const tab = tabId && configStore.getTabs(appId).find((t) => t.id === tabId);
+    if (tab) this.showTab(appId, tab);
+    else this.showAppPrimary(appId);
   }
 
   // A link that isn't the same site as (and doesn't look like an auth hop
