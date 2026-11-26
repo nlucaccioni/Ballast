@@ -63,4 +63,4 @@ function watchAppBadge(view, onChange) {
   view.webContents.ipc.on(REPORT_UNREAD, (event, count) => onChange(count));
 }
 
-module.exports = { watchTitleCount, watchAppBadge };
+module.exports = { watchTitleCount, watchAppBadge, titleCount };
